@@ -1,0 +1,15 @@
+crop 60 440
+wait .3
+move 340 231 0
+record
+down
+move 590 231 2.2
+wait .5
+move 540 350 1
+move 400 340 1.2
+move 230 305 1.4
+move 120 260 1.4
+move 200 130 1.2
+move 330 110 1.4
+up
+wait .8
