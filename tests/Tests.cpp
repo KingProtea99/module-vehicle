@@ -1,9 +1,12 @@
 // Vehicle module tests, in a real PhysicsWorld at 30 ticks per second: standing, driving, braking, slopes, steering, drifting, jumping,
 // turning over, odd settings, and the same result again.
 #include "vehicle/sim/Vehicle.h"
+#include "vehicle/sim/VehicleSystem.h"
 #include "vehicle/view/VehicleView.h"
 
+#include "mealkit/core/Composition.h"
 #include "mealkit/core/Hash.h"
+#include "mealkit/sim/Table.h"
 
 #include <cstdio>
 #include <functional>
@@ -166,6 +169,26 @@ static void steering() {
     if (drifted[1] <= 2.0f * drifted[0]) std::printf("slip %.3f, with the handbrake %.3f\n", static_cast<double>(drifted[0]), static_cast<double>(drifted[1]));
     CHECK(drifted[1] > 2.0f * drifted[0]);
 
+    // Braking hard in a fast turn: more grip at the rear keeps the car from spinning around
+    f32 spun[2] = {};
+    for (int stable = 0; stable < 2; ++stable) {
+        Tuning t;
+        t.topSpeed = 38.0f, t.acceleration = 13.0f, t.braking = 18.0f, t.grip = 1.9f, t.fastSteering = 0.14f;
+        t.rearGrip = stable ? 1.4f : 1.0f;
+        Track w(t);
+        w.ground();
+        w.put({0, 0.8f, 0});
+        w.run(2.5f, {1, 0, false});
+        w.run(1.5f, {-1, 1, false}, [&] {
+            const Vec3 v = w.physics.linearVelocity(w.car.body);
+            if (lengthSq(v) < 25.0f) return;
+            const f32 aside = detail::absolute(dot(normalize(v), rotate(w.physics.rotation(w.car.body), Vec3{1, 0, 0})));
+            spun[stable] = aside > spun[stable] ? aside : spun[stable];
+        });
+    }
+    if (spun[1] >= 0.6f * spun[0]) std::printf("aside %.3f, with more rear grip %.3f\n", static_cast<double>(spun[0]), static_cast<double>(spun[1]));
+    CHECK(spun[1] < 0.6f * spun[0]);
+
     // Full steering at top speed doesn't tip it over
     Track w;
     w.ground();
@@ -314,13 +337,144 @@ static void view() {
     const WheelPose left = wheelPose(w.car, w.tuning, 0, w.at(), r), right = wheelPose(w.car, w.tuning, 1, w.at(), r);
     // Facing +x: the front is at +x, the right side at -z, and the wheels touch the ground
     CHECK(near(left.position.x, 1.3f) < 0.02f && near(left.position.z, 0.8f) < 0.02f && near(right.position.z, -0.8f) < 0.02f);
-    CHECK(near(left.position.y, w.tuning.wheelRadius) < 0.02f && skid(w.car) == 0.0f);
+    CHECK(near(left.position.y, w.tuning.wheelRadius) < 0.02f && skid(w.car, w.tuning) == 0.0f);
     const f32 before = w.car.wheels[0].turned;
     w.run(kDt * 3, {1, 0, false});
     CHECK(w.car.wheels[0].turned > before && speedRatio(w.car, w.tuning) > 0.0f && kmPerHour(w.car) > 1.0f);
 }
 
+static Tuning motorbike() { // docs/index.md "Setting up a car"
+    Tuning t;
+    t.twoWheels = true;
+    t.mass = 220, t.halfSize = {0.22f, 0.3f, 0.9f}, t.wheelRadius = 0.32f, t.axleFront = 0.7f, t.axleRear = 0.7f, t.travel = 0.25f;
+    t.springFrequency = 2.5f, t.topSpeed = 38, t.acceleration = 11, t.grip = 1.8f, t.steering = 0.5f, t.fastSteering = 0.1f, t.rollResistance = 0.8f;
+    return t;
+}
+
+static f32 leanOf(const Track& w) { // to the right is positive
+    const Quat r = w.physics.rotation(w.car.body);
+    return -rotate(r, Vec3{1, 0, 0}).y;
+}
+
+static void motorbikes() {
+    // Stands, drives off straight, on both wheels, and stops again without tipping over
+    for (const f32 dt : {1.0f / 30.0f, 1.0f / 60.0f}) {
+        Track w(motorbike());
+        w.dt = dt;
+        w.ground();
+        w.put({0, 1.2f, -400});
+        w.run(3, {});
+        CHECK(near(w.at().y, restHeight(w.tuning, kGravity)) < 0.03f && w.upright() > 0.999f && w.car.wheels[0].grounded && w.car.wheels[2].grounded);
+        CHECK(!w.car.wheels[1].grounded && !w.car.wheels[3].grounded);
+        const Vec3 before = w.at();
+        w.run(5, {});
+        CHECK(length(w.at() - before) < 0.02f);
+        f32 lowest = 1;
+        w.run(12, {1, 0, false}, [&] { lowest = w.upright() < lowest ? w.upright() : lowest; });
+        CHECK(w.car.speed > 0.9f * w.tuning.topSpeed && near(w.at().x, 0) < 0.1f && lowest > 0.97f);
+        const f32 fast = w.car.speed, from = w.at().z;
+        w.run(fast / w.tuning.braking + 0.7f, {-1, 0, false}, [&] { lowest = w.upright() < lowest ? w.upright() : lowest; });
+        if (w.car.speed >= 1.0f || lowest <= 0.95f) std::printf("bike dt %.3f: speed %.2f, upright %.3f\n", static_cast<double>(dt), static_cast<double>(w.car.speed), static_cast<double>(lowest));
+        CHECK(w.car.speed < 1.0f && w.at().z - from < 1.5f * fast * fast / (2 * w.tuning.braking) && lowest > 0.95f);
+
+        // Leans into the turn, the same to both sides, and comes up again after it
+        f32 lean[2], x[2];
+        for (int side = 0; side < 2; ++side) {
+            Track b(motorbike());
+            b.dt = dt;
+            b.ground();
+            b.put({0, 0.9f, 0});
+            b.run(2, {1, 0, false});
+            b.run(2, {0.3f, side ? -1.0f : 1.0f, false});
+            lean[side] = leanOf(b), x[side] = b.at().x;
+            b.run(2, {0.3f, 0, false});
+            CHECK(b.upright() > 0.98f && b.recoveries == 0);
+        }
+        if (lean[0] <= 0.3f) std::printf("bike lean %.3f %.3f\n", static_cast<double>(lean[0]), static_cast<double>(lean[1]));
+        CHECK(lean[0] > 0.3f && lean[0] < mealkit::detSin(0.9f) && near(lean[0], -lean[1]) < 0.02f && x[0] > 3.0f && near(x[0], -x[1]) < 0.1f);
+    }
+    // A jump: lands on its wheels, upright
+    Track j(motorbike());
+    j.ground();
+    mealkit::physics::BodyDesc ramp;
+    ramp.motion = mealkit::physics::Motion::Static;
+    ramp.rotation = mealkit::detQuatFromAxisAngle({1, 0, 0}, -0.25f);
+    ramp.position = {0, 0, 40};
+    j.physics.createBox({4, 0.5f, 6}, ramp);
+    j.put({0, 0.8f, 0});
+    u32 air = 0;
+    j.run(5, {1, 0, false}, [&] { air = j.car.airTicks > air ? j.car.airTicks : air; });
+    j.run(2, {});
+    CHECK(air > 10 && j.upright() > 0.98f && j.car.wheels[0].grounded && j.car.wheels[2].grounded && j.at().z > 50);
+    // Knocked flat it stays down, then stands up by itself
+    Track f(motorbike());
+    f.ground();
+    f.put({0, 1, 0});
+    f.physics.setTransform(f.car.body, {0, 0.4f, 0}, mealkit::detQuatFromAxisAngle({0, 0, 1}, mealkit::kDetHalfPi));
+    f.run(1, {});
+    CHECK(f.upright() < 0.3f);
+    f.run(4, {});
+    CHECK(f.recoveries == 1 && f.upright() > 0.99f);
+    // Wheel poses for drawing: two, in the middle
+    CHECK(hasWheel(f.tuning, 0) && !hasWheel(f.tuning, 1) && hasWheel(f.tuning, 2) && !hasWheel(f.tuning, 3) && wheelCount(f.tuning) == 2);
+}
+
+// The system as a game runs it: what a car does becomes events, and a row gives it a boost
+static void composed() {
+    namespace sys = mealkit::systems;
+    const char* text = R"(@format compose 1
+kind Car
+  use vehicle
+    minJump 0.2
+    minDrift 0.5
+order
+  vehicle
+  flow
+)";
+    sys::Composition composition;
+    std::vector<std::string> errors;
+    CHECK(sys::parseComposition(text, "game.compose", composition, errors));
+    sys::Runner runner;
+    sys::ComponentStore parts;
+    CHECK(runner.setup(composition, {"Car"}, parts, errors));
+    mealkit::sim::Table<sys::FlowRow> flow;
+    flow.ids = {"jump_boost"};
+    flow.rows.emplace_back();
+    flow.rows[0].when = "vehicle.landed";
+    flow.rows[0].run = "vehicle.boost";
+    flow.rows[0].amount = 50;
+    flow.rows[0].duration = mealkit::Ticks::seconds(1.0f);
+    CHECK(runner.setFlow(flow, errors));
+    for (const std::string& e : errors) std::printf("%s\n", e.c_str());
+    runner.place(parts, "Car", 0, 0);
+    const u32 rate = mealkit::reflect::tickRate();
+    Car car;
+    Tuning t;
+    const auto tick = [&](u32 at, DriveResult r) {
+        runner.clearEvents();
+        report(*parts.edit<Rules>("Car", 0, "vehicle"), car, r, t);
+        runner.step(parts, at);
+        return runner.events().size();
+    };
+    CHECK(tick(1, {2, false}) == 0); // a hop
+    CHECK(tick(2, {rate, true}) == 2 && runner.events()[0].event.value == 1.0f);
+    CHECK(parts.value("Car", 0, "enginePower", 1.0f) == 100.0f / 100.0f + 0.5f);
+    CHECK(powered(t, 1.5f).topSpeed == t.topSpeed * 1.5f && powered(t, 0.0f).topSpeed == 1.0f);
+    CHECK(tick(rate, {}) == 0 && parts.value("Car", 0, "enginePower", 1.0f) == 1.5f);
+    tick(rate + 2, {});
+    CHECK(parts.value("Car", 0, "enginePower", 1.0f) == 1.0f);
+    car.wheels[2].sliding = true;
+    car.speed = 10;
+    u32 drifts = 0;
+    for (u32 i = 0; i < rate; ++i) drifts += static_cast<u32>(tick(100 + i, {}));
+    CHECK(drifts == 1);
+    car.wheels[2].sliding = false;
+    CHECK(tick(300, {}) == 1 && std::strcmp(runner.events()[0].system->events[runner.events()[0].event.event], "driftEnd") == 0 && runner.events()[0].event.value == 1.0f);
+}
+
 int main() {
+    motorbikes();
+    composed();
     standing();
     driving();
     steering();
